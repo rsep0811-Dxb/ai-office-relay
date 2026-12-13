@@ -1,0 +1,38 @@
+
+name: Gemini Office Worker
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gemini-office-worker
+  cancel-in-progress: false
+
+jobs:
+  run-gemini:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependency
+        run: pip install httpx
+
+      - name: Run Gemini worker
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          RELAY_URL: ${{ secrets.RELAY_URL }}
+          RELAY_SHARED_KEY: ${{ secrets.RELAY_SHARED_KEY }}
+        run: python gemini_worker.py
