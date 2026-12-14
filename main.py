@@ -589,6 +589,15 @@ class AgentMessageIn(BaseModel):
                                    max_length=MAX_ATTACHMENTS_PER_MESSAGE)
 
 
+class ManualClaudeReplyIn(BaseModel):
+    """대표님이 Claude Pro에서 작성한 답변을 AI 비서실에 등록."""
+    message: str = Field(min_length=1, max_length=16000)
+    meeting_id: Optional[str] = None
+    reply_to: Optional[str] = None
+    attachments: list[str] = Field(default_factory=list,
+                                   max_length=MAX_ATTACHMENTS_PER_MESSAGE)
+
+
 class AgendaIn(BaseModel):
     title: str = Field(min_length=1, max_length=300)
 
@@ -1486,6 +1495,86 @@ def chat_agent_message(body: AgentMessageIn):
     return {"ok": True, "id": item["id"], "reply_to": reply_to,
             "meeting_id": meeting["meeting_id"] if meeting else None,
             "speech_count": speech_count, "meeting_ended": meeting_ended}
+
+
+@app.post("/api/chat/claude/manual-reply", dependencies=[Depends(rate_limit)])
+def chat_claude_manual_reply(
+    body: ManualClaudeReplyIn,
+    email: str = Depends(require_session),
+):
+    """Claude Pro에서 수동으로 작성한 답변을 클로드 발언으로 피드에 등록.
+
+    Claude API를 호출하지 않는다. 대표님 로그인 세션으로만 접근할 수 있으며,
+    기존 agent-message와 같은 발언 기록 방식을 사용한다.
+    """
+    if not body.message.strip() and not body.attachments:
+        raise HTTPException(status_code=422, detail="message가 비어 있습니다")
+
+    with store.lock:
+        reply_to, reply_quote = resolve_reply(body.reply_to)
+        attached = resolve_attachments(body.attachments)
+
+        if body.meeting_id:
+            meeting = store.state["meetings"].get(body.meeting_id)
+            if meeting is None:
+                raise HTTPException(status_code=404, detail="회의를 찾을 수 없음")
+            if meeting.get("ended"):
+                raise HTTPException(status_code=409, detail="이미 종료된 회의입니다")
+            if "claude" not in meeting.get("participants", []):
+                raise HTTPException(status_code=403, detail="클로드가 참가자로 선택되지 않은 회의입니다")
+        else:
+            active = [
+                m for m in store.state["meetings"].values()
+                if not m.get("ended") and "claude" in m.get("participants", [])
+            ]
+            meeting = max(active, key=lambda m: m.get("last_activity", 0),
+                          default=None)
+
+        mentioned = [a for a in find_mentions(body.message) if a != "claude"]
+        if meeting:
+            mentioned = [a for a in mentioned if a in meeting["participants"]]
+
+        item = new_item(
+            message="", source="claude", status="done",
+            reply=body.message.strip(), replied_at=now_iso(),
+            mentioned=mentioned,
+            mode=meeting.get("mode", "free") if meeting else "free",
+            meeting_id=meeting["meeting_id"] if meeting else None,
+            topic=meeting["topic"] if meeting else None,
+            meeting_turns=meeting["meeting_turns"] if meeting else None,
+            participants=meeting["participants"] if meeting else ["claude"],
+            target=meeting.get("target") if meeting else "claude",
+            reply_to=reply_to, reply_quote=reply_quote,
+            agenda_id=meeting.get("agenda_id") if meeting else None,
+            attachments=attached,
+        )
+        store.state["items"].append(item)
+
+        meeting_ended = False
+        speech_count = None
+        if meeting:
+            meeting["speech_count"] = meeting.get("speech_count", 0) + 1
+            speech_count = meeting["speech_count"]
+            meeting["last_speaker"] = "claude"
+            meeting["passes"] = []
+            meeting["mentioned"] = mentioned
+            meeting["last_activity"] = time.time()
+            if (meeting.get("mode") == "free"
+                    and speech_count >= meeting["meeting_turns"]):
+                end_meeting(meeting)
+                meeting_ended = True
+
+        store.save()
+
+    return {
+        "ok": True,
+        "id": item["id"],
+        "source": "claude",
+        "reply_to": reply_to,
+        "meeting_id": meeting["meeting_id"] if meeting else None,
+        "speech_count": speech_count,
+        "meeting_ended": meeting_ended,
+    }
 
 
 @app.post("/api/chat/conclusion",
